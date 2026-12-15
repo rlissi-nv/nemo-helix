@@ -61,8 +61,6 @@ import httpx
 DEFAULT_SPAN_RETENTION_DAYS = 90
 SPAN_RETENTION_SAFETY_DAYS = 1
 MAX_SORTED_EVALUATIONS = 1000
-PROACTIVE_TOKEN_REFRESH_SECONDS = 2400
-MAX_RETRY_BACKOFF_SECONDS = 30
 
 # Read-model semantic field -> canonical source attribute accepted by /ingest/spans.
 SEMANTIC_TO_SOURCE_KEY = {
@@ -171,7 +169,6 @@ class Api:
         self.attempts = attempts
         self.token_command = token_command
         self._token_lock = threading.Lock()
-        self._token_fetched_at = time.monotonic() if token else 0.0
         self.client = httpx.Client(base_url=base_url.rstrip("/"), headers=headers, timeout=timeout)
 
     def request(
@@ -187,15 +184,13 @@ class Api:
         attempts = attempts or self.attempts
         refreshed_on_403 = False
         for attempt in range(attempts):
-            if self.token_command and (time.monotonic() - self._token_fetched_at) > PROACTIVE_TOKEN_REFRESH_SECONDS:
-                self._refresh_token(self.client.headers.get("Authorization"), reason="proactive refresh")
             try:
                 response = self.client.request(method, path, params=params, json=body)
             except httpx.TransportError as exc:
                 if attempt == attempts - 1:
                     raise
-                log(f"{self.label}: transport error {exc!r}; retrying ({attempt + 1}/{attempts - 1})")
-                time.sleep(min(2**attempt, MAX_RETRY_BACKOFF_SECONDS) + random.random())
+                log(f"{self.label}: transport error {exc!r}; retrying")
+                time.sleep(2**attempt + random.random())
                 continue
             if response.status_code in ok:
                 return None
@@ -212,11 +207,8 @@ class Api:
                 refreshed_on_403 = True
                 self._refresh_token(response.request.headers.get("Authorization"), reason="403 RBAC from server")
                 continue
-            if response.status_code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
-                log(
-                    f"{self.label}: HTTP {response.status_code} on {method} {path}; retrying ({attempt + 1}/{attempts - 1})"
-                )
-                time.sleep(min(2**attempt, MAX_RETRY_BACKOFF_SECONDS) + random.random())
+            if response.status_code in (429, 502, 503, 504) and attempt < attempts - 1:
+                time.sleep(2**attempt + random.random())
                 continue
             if response.status_code >= 400:
                 raise ApiError(response)
@@ -240,7 +232,6 @@ class Api:
                 return  # another thread already refreshed
             log(f"{self.label}: {reason}; refreshing token")
             self.client.headers["Authorization"] = f"Bearer {self._run_token_command(self.token_command or '')}"
-            self._token_fetched_at = time.monotonic()
 
     def get(self, path: str, params: Any = None, *, missing_ok: bool = False, attempts: int | None = None) -> Any:
         return self.request("GET", path, params=params, ok=(404,) if missing_ok else (), attempts=attempts)
@@ -313,8 +304,12 @@ class State:
 @dataclass
 class Rejects:
     path: Path
+    dry_run: bool = False
 
     def write(self, kind: str, record: Any, error: str) -> None:
+        if self.dry_run:
+            log(f"DRY RUN rejected {kind}: {error[:2000]}")
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a") as handle:
             handle.write(json.dumps({"kind": kind, "error": error[:2000], "record": record}) + "\n")
@@ -521,7 +516,7 @@ def ensure_workspace(opts: Options, src_ws: str, dst_ws: str) -> None:
         if exc.status_code == 403 and opts.allow_existing:
             opts.dst.total(intake(dst_ws, "spans"))
             log(
-                f"[{src_ws}] entities API returned 403 (token lacks entities scope); "
+                f"[{src_ws}] entities API returned 403; "
                 f"target workspace {dst_ws!r} is reachable via intake and --allow-existing is set"
             )
             return
@@ -810,7 +805,7 @@ def copy_baselines(opts: Options, state: State, dst_ws: str, experiments: list[d
 
 def copy_workspace(opts: Options, src_ws: str, dst_ws: str) -> None:
     state = State.load(opts.state_dir / f"{src_ws}.json")
-    rejects = Rejects(opts.state_dir / f"{src_ws}.rejects.jsonl")
+    rejects = Rejects(opts.state_dir / f"{src_ws}.rejects.jsonl", dry_run=opts.dry_run)
     log(f"[{src_ws}] -> {dst_ws} (phases: {', '.join(sorted(opts.phases))})")
     ensure_workspace(opts, src_ws, dst_ws)
     if "insights" in opts.phases:

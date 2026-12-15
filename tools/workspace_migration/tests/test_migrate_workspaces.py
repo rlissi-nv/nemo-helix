@@ -6,10 +6,12 @@
 Run from the repo root: uv run pytest tools/workspace_migration/tests -q
 """
 
+import concurrent.futures as cf
 import importlib.util
 import json
 import random
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -192,51 +194,25 @@ def test_api_refreshes_token_once_on_403_rbac(monkeypatch: pytest.MonkeyPatch) -
     assert calls == 2
 
 
-def test_api_refreshes_token_proactively_before_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
-    now = [1000.0]
-    monkeypatch.setattr(mw.time, "monotonic", lambda: now[0])
-    tokens = iter(["fresh"])
-    monkeypatch.setattr(mw.Api, "_run_token_command", staticmethod(lambda command: next(tokens)))
-
-    seen_auth: list[str | None] = []
+def test_api_initial_token_command_runs_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    monkeypatch.setattr(mw.Api, "_run_token_command", staticmethod(lambda command: calls.append(command) or "fresh"))
+    api = mw.Api("https://example.test", None, label="dst", token_command="get-token")
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen_auth.append(request.headers.get("Authorization"))
+        assert request.headers["Authorization"] == "Bearer fresh"
         return httpx.Response(200, json={"ok": True})
 
-    api = mw.Api("https://example.test", "initial", label="dst", token_command="unused")
     api.client = httpx.Client(
         base_url="https://example.test", headers=dict(api.client.headers), transport=httpx.MockTransport(handler)
     )
-    assert api.get("/first") == {"ok": True}
-    now[0] += mw.PROACTIVE_TOKEN_REFRESH_SECONDS + 1
-    assert api.get("/second") == {"ok": True}
-    assert seen_auth == ["Bearer initial", "Bearer fresh"]
+    assert api.get("/x") == {"ok": True}
+    assert api.get("/y") == {"ok": True}
+    assert calls == ["get-token"]
 
 
-def test_api_retries_http_500_with_capped_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    sleeps: list[float] = []
-    monkeypatch.setattr(mw.time, "sleep", sleeps.append)
-    monkeypatch.setattr(mw.random, "random", lambda: 0.0)
-
-    attempts = 0
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal attempts
-        attempts += 1
-        if attempts < 7:
-            return httpx.Response(500, json={"detail": "transient"})
-        return httpx.Response(200, json={"ok": True})
-
-    api = mw.Api("https://example.test", None, label="dst", attempts=8)
-    api.client = httpx.Client(
-        base_url="https://example.test", headers=dict(api.client.headers), transport=httpx.MockTransport(handler)
-    )
-    assert api.get("/flaky") == {"ok": True}
-    assert sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
-
-
-def test_ensure_workspace_403_with_allow_existing_falls_back_to_intake() -> None:
+@pytest.mark.parametrize("intake_status", [200, 403, 404])
+def test_ensure_workspace_403_with_allow_existing_falls_back_to_intake(intake_status: int) -> None:
     seen_paths: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -244,7 +220,7 @@ def test_ensure_workspace_403_with_allow_existing_falls_back_to_intake() -> None
         if request.url.path == "/apis/entities/v2/workspaces/ws-dst":
             return httpx.Response(403, text="RBAC: access denied")
         if request.url.path == "/apis/intake/v2/workspaces/ws-dst/spans":
-            return httpx.Response(200, json={"data": [], "pagination": {"total_results": 5}})
+            return httpx.Response(intake_status, json={"data": [], "pagination": {"total_results": 5}})
         return httpx.Response(404)
 
     dst = mw.Api("https://example.test", None, label="dst")
@@ -264,7 +240,12 @@ def test_ensure_workspace_403_with_allow_existing_falls_back_to_intake() -> None
         allow_existing=True,
         dry_run=False,
     )
-    mw.ensure_workspace(opts, "ws-src", "ws-dst")
+    if intake_status == 200:
+        mw.ensure_workspace(opts, "ws-src", "ws-dst")
+    else:
+        with pytest.raises(mw.ApiError) as exc_info:
+            mw.ensure_workspace(opts, "ws-src", "ws-dst")
+        assert exc_info.value.status_code == intake_status
     assert seen_paths == [
         "/apis/entities/v2/workspaces/ws-dst",
         "/apis/intake/v2/workspaces/ws-dst/spans",
@@ -276,12 +257,25 @@ def test_ensure_workspace_403_with_allow_existing_falls_back_to_intake() -> None
     assert exc_info.value.status_code == 403
 
 
-def test_copy_workspace_dry_run_skips_evaluations_cache(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "phases",
+    [
+        {"experiments", "evaluations"},
+        {"insights", "experiments", "evaluations", "spans", "evaluator-results", "annotations"},
+    ],
+)
+@pytest.mark.parametrize("reject_evaluation", [False, True])
+def test_copy_workspace_dry_run_skips_evaluations_cache(
+    tmp_path: Path, phases: set[str], reject_evaluation: bool
+) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/experiments"):
             return httpx.Response(200, json={"data": [], "pagination": {"total_results": 0, "total_pages": 1}})
         if request.url.path.endswith("/evaluations"):
-            return httpx.Response(200, json={"data": [], "pagination": {"total_results": 0, "total_pages": 1}})
+            rows = [{"id": "e1", "name": "e1"}] if reject_evaluation else []
+            return httpx.Response(
+                200, json={"data": rows, "pagination": {"total_results": len(rows), "total_pages": 1}}
+            )
         return httpx.Response(200, json={"data": [], "pagination": {"total_results": 0, "total_pages": 1}})
 
     api = mw.Api("https://example.test", None, label="src")
@@ -293,7 +287,7 @@ def test_copy_workspace_dry_run_skips_evaluations_cache(tmp_path: Path) -> None:
         src=api,
         dst=api,
         state_dir=state_dir,
-        phases={"experiments", "evaluations"},
+        phases=phases,
         since=None,
         until=None,
         span_page_size=500,
@@ -304,3 +298,69 @@ def test_copy_workspace_dry_run_skips_evaluations_cache(tmp_path: Path) -> None:
     )
     mw.copy_workspace(opts, "ws-src", "ws-dst")
     assert not state_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "path", ["insights", "experiments", "evaluations", "ingest/spans", "evaluator-results", "annotations"]
+)
+def test_api_does_not_replay_posts_on_500(path: str) -> None:
+    writes = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        writes.append(request.content)  # Simulate a committed write followed by a response failure.
+        return httpx.Response(500)
+
+    api = mw.Api("https://example.test", None, label="dst")
+    api.client = httpx.Client(base_url="https://example.test", transport=httpx.MockTransport(handler))
+    with pytest.raises(mw.ApiError):
+        api.post("/" + path, {"value": 1})
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize("body,attempts", [("Forbidden", 6), ("RBAC: access denied", 1)])
+def test_api_does_not_refresh_unrelated_403_or_exhausted_budget(
+    body: str, attempts: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected_refresh(command: str) -> str:
+        pytest.fail("unexpected refresh")
+
+    monkeypatch.setattr(mw.Api, "_run_token_command", staticmethod(unexpected_refresh))
+    api = mw.Api("https://example.test", "initial", label="dst", token_command="unused", attempts=attempts)
+    api.client = httpx.Client(
+        base_url="https://example.test",
+        headers=dict(api.client.headers),
+        transport=httpx.MockTransport(lambda request: httpx.Response(403, text=body)),
+    )
+    with pytest.raises(mw.ApiError) as exc_info:
+        api.get("/denied")
+    assert exc_info.value.status_code == 403
+
+
+def test_rejects_dry_run_does_not_create_directory(tmp_path: Path) -> None:
+    path = tmp_path / "missing" / "rejects.jsonl"
+    mw.Rejects(path, dry_run=True).write("span", {"invalid": True}, "invalid span")
+    assert not path.parent.exists()
+    mw.Rejects(path).write("span", {"invalid": True}, "invalid span")
+    assert json.loads(path.read_text())["kind"] == "span"
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_concurrent_auth_failures_refresh_once(status: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    barrier = threading.Barrier(4)
+    calls = []
+    monkeypatch.setattr(mw.Api, "_run_token_command", staticmethod(lambda command: calls.append(command) or "fresh"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers["Authorization"] == "Bearer stale":
+            barrier.wait(timeout=5)
+            return httpx.Response(status, text="RBAC: access denied")
+        assert request.headers["Authorization"] == "Bearer fresh"
+        return httpx.Response(200, json={"ok": True})
+
+    api = mw.Api("https://example.test", "stale", label="dst", token_command="unused")
+    api.client = httpx.Client(
+        base_url="https://example.test", headers=dict(api.client.headers), transport=httpx.MockTransport(handler)
+    )
+    with cf.ThreadPoolExecutor(4) as pool:
+        assert list(pool.map(api.get, ["/x"] * 4)) == [{"ok": True}] * 4
+    assert calls == ["unused"]
